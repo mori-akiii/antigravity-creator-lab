@@ -1,0 +1,8 @@
+{
+  "name": "Antigravity 創作者每日實驗室",
+  "short_name": "AGY 學習室",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#faf8f5",
+  "theme_color": "#2f6b58"
+}

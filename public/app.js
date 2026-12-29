@@ -36,13 +36,270 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-async function api(path, options) {
-  const res = await fetch(path, options);
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `HTTP ${res.status}`);
+const STORAGE_KEY = 'agy_creator_lab_v1';
+let useStandaloneMode = false;
+
+function getLocalStore() {
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw) return JSON.parse(raw);
+  return null;
+}
+
+function saveLocalStore(store) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+}
+
+async function ensureLocalStore() {
+  let store = getLocalStore();
+  if (store) return store;
+  const starter = await fetch('./starter-lessons.json').then((r) => r.json());
+  store = {
+    lessons: starter,
+    logs: [
+      {
+        id: 'seed-log-1',
+        track: 'content',
+        title: 'Use case: Why marketers choose Google Antigravity',
+        url: 'https://antigravity.google/use-cases/marketer/',
+        snippet: 'Build custom skills, run workflows in parallel, install Google Workspace plugins, and steer campaign artifacts.',
+        sourceType: 'official_docs',
+        discoveredAt: new Date().toISOString(),
+      },
+    ],
+    topics: [
+      { id: 't1', keyword: 'Google Antigravity social media content workflow', track: 'content' },
+      { id: 't2', keyword: 'Google Antigravity generate_image carousel', track: 'image' },
+      { id: 't3', keyword: 'Google Antigravity automate video reels shorts', track: 'video' },
+    ],
+    geminiApiKey: '',
+    schedulerEnabled: true,
+  };
+  saveLocalStore(store);
+  return store;
+}
+
+function calcLocalStreak(lessons) {
+  const dates = Array.from(
+    new Set(
+      lessons
+        .filter((l) => l.progress?.status === 'completed' && l.progress?.completedAt)
+        .map((l) => l.progress.completedAt.slice(0, 10))
+    )
+  ).sort((a, b) => (a > b ? -1 : 1));
+  if (!dates.length) return 0;
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  if (dates[0] !== today && dates[0] !== yesterday) return 0;
+  let streak = 1;
+  for (let i = 1; i < dates.length; i++) {
+    const diff = new Date(`${dates[i - 1]}T00:00:00Z`) - new Date(`${dates[i]}T00:00:00Z`);
+    if (diff === 86400000) streak++;
+    else break;
   }
-  return res.status === 204 ? null : res.json();
+  return streak;
+}
+
+async function generateStandaloneLesson(store, track) {
+  const dayNumber = Math.max(0, ...store.lessons.map((l) => l.dayNumber)) + 1;
+  const apiKey = store.geminiApiKey?.trim();
+  const trackLabels = { content: '度 Content', image: '整圖視覺', video: '剪片自動化' };
+
+  if (apiKey) {
+    try {
+      const searchRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `Search for practical Google Antigravity tutorials for ${trackLabels[track]} on Instagram, Threads, TikTok, or Xiaohongshu.` }] }],
+            tools: [{ google_search: {} }],
+          }),
+        }
+      );
+      const searchJson = await searchRes.json();
+      const chunks = searchJson.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      const sources = chunks
+        .filter((c) => c.web?.uri && c.web?.title)
+        .slice(0, 3)
+        .map((c) => ({ title: c.web.title, url: c.web.uri }));
+
+      for (const s of sources) {
+        if (!store.logs.some((l) => l.url === s.url)) {
+          store.logs.unshift({
+            id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            track,
+            title: s.title,
+            url: s.url,
+            snippet: searchJson.candidates?.[0]?.content?.parts?.[0]?.text?.slice(0, 180) || s.title,
+            sourceType: 'web_search',
+            discoveredAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      const genRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [{
+                text: `你是繁體中文 Social Media 導師，請設計一堂 Day ${dayNumber}、15-30 分鐘、主題為「${trackLabels[track]}」嘅 Google Antigravity 課程。嚴格回傳 JSON：{"title":"Day ${dayNumber}：...","summary":"...","platform":"all","durationMinutes":20,"blocks":{"concept":{"durationMinutes":5,"heading":"概念速讀：...","body":"...","keyTakeaways":["...","..."]},"practice":{"durationMinutes":10,"heading":"實戰 Prompt：...","explanation":"...","promptTitle":"...","promptTemplate":"...","tags":["#Antigravity"]},"microTasks":{"durationMinutes":5,"heading":"今日動手微任務","tasks":[{"id":"t1","label":"..."},{"id":"t2","label":"..."}]}}}`
+              }]
+            }],
+            generationConfig: { responseMimeType: 'application/json' },
+          }),
+        }
+      );
+      const genJson = await genRes.json();
+      const parsed = JSON.parse(genJson.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}');
+      if (parsed.title && parsed.blocks) {
+        const lesson = {
+          id: `day-${dayNumber}-${track}-${Date.now()}`,
+          dayNumber,
+          track,
+          platform: parsed.platform || 'all',
+          title: parsed.title,
+          summary: parsed.summary || '每日 15–30 分鐘實戰微學習。',
+          durationMinutes: Math.max(15, Math.min(30, parsed.durationMinutes || 20)),
+          blocks: parsed.blocks,
+          sources: sources.length ? sources : [{ title: 'Google Antigravity Docs', url: 'https://antigravity.google/docs/' }],
+          isAiGenerated: true,
+          createdAt: new Date().toISOString(),
+          progress: { lessonId: '', status: 'not_started', completedTasks: [], notes: '', timeSpentSeconds: 0, completedAt: null },
+        };
+        lesson.progress.lessonId = lesson.id;
+        store.lessons.push(lesson);
+        saveLocalStore(store);
+        return { lesson, discoveredSources: sources };
+      }
+    } catch {
+      // Fall through to offline fallback
+    }
+  }
+
+  const fallbackLesson = {
+    id: `day-${dayNumber}-${track}-${Date.now()}`,
+    dayNumber,
+    track,
+    platform: 'all',
+    title: `Day ${dayNumber}：${trackLabels[track]} — Antigravity 每日實戰練習`,
+    summary: '用 20 分鐘將網上工作流轉化成可重複使用嘅 IG / Threads / 小紅書創作流程。',
+    durationMinutes: 20,
+    blocks: {
+      concept: {
+        durationMinutes: 5,
+        heading: '概念速讀：建立可重複使用嘅工作流',
+        body: '將每次重複做嘅選題、出圖或剪片步驟寫成 Prompt 範本或 Skill，係節省創作時間嘅關鍵。',
+        keyTakeaways: ['設定好 GEMINI_API_KEY 後可啟用即時網上搜尋生成。', '把好用的 Prompt 存入 Workspace。'],
+      },
+      practice: {
+        durationMinutes: 8,
+        heading: '實戰 Prompt 拆解',
+        explanation: '複製以下指令到 Antigravity 執行：',
+        promptTitle: `${trackLabels[track]} 實戰指令`,
+        promptTemplate: `幫我針對「${trackLabels[track]}」設計一套適合 IG / 小紅書創作者嘅 Antigravity Workflow，並列出 3 個即時可用嘅執行步驟。`,
+        tags: ['#Antigravity', '#SocialMedia'],
+      },
+      microTasks: {
+        durationMinutes: 7,
+        heading: '今日動手微任務',
+        tasks: [
+          { id: `d${dayNumber}-t1`, label: '複製上面 Prompt 並喺 Antigravity 實測一次' },
+          { id: `d${dayNumber}-t2`, label: '喺右邊筆記欄記低測試結果' },
+        ],
+      },
+    },
+    sources: [{ title: 'Google Antigravity Docs', url: 'https://antigravity.google/docs/' }],
+    isAiGenerated: false,
+    createdAt: new Date().toISOString(),
+    progress: { lessonId: '', status: 'not_started', completedTasks: [], notes: '', timeSpentSeconds: 0, completedAt: null },
+  };
+  fallbackLesson.progress.lessonId = fallbackLesson.id;
+  store.lessons.push(fallbackLesson);
+  saveLocalStore(store);
+  return { lesson: fallbackLesson, discoveredSources: [] };
+}
+
+async function standaloneApi(path, options) {
+  const store = await ensureLocalStore();
+  const method = options?.method || 'GET';
+  const body = options?.body ? JSON.parse(options.body) : {};
+
+  if (path === '/api/dashboard') {
+    const completed = store.lessons.filter((l) => l.progress?.status === 'completed');
+    const todayLesson = store.lessons.find((l) => l.progress?.status !== 'completed') || store.lessons[store.lessons.length - 1] || null;
+    return {
+      todayLesson,
+      streakDays: calcLocalStreak(store.lessons),
+      completedCount: completed.length,
+      totalCount: store.lessons.length,
+      hasGeminiKey: Boolean(store.geminiApiKey?.trim()),
+      schedulerEnabled: store.schedulerEnabled !== false,
+    };
+  }
+  if (path === '/api/lessons') return store.lessons;
+  if (path === '/api/discover/logs') return store.logs;
+  if (path === '/api/topics' && method === 'GET') return store.topics;
+  if (path === '/api/topics' && method === 'POST') {
+    const t = { id: `t-${Date.now()}`, keyword: body.keyword, track: body.track || 'content' };
+    store.topics.push(t);
+    saveLocalStore(store);
+    return t;
+  }
+  if (path.startsWith('/api/topics/') && method === 'DELETE') {
+    const id = decodeURIComponent(path.split('/').pop());
+    store.topics = store.topics.filter((t) => t.id !== id);
+    saveLocalStore(store);
+    return null;
+  }
+  if (path === '/api/settings' && method === 'POST') {
+    if (typeof body.geminiApiKey === 'string') store.geminiApiKey = body.geminiApiKey.trim();
+    if (typeof body.schedulerEnabled === 'boolean') store.schedulerEnabled = body.schedulerEnabled;
+    saveLocalStore(store);
+    return { hasGeminiKey: Boolean(store.geminiApiKey), schedulerEnabled: store.schedulerEnabled };
+  }
+  if (path === '/api/discover/refresh' && method === 'POST') {
+    return generateStandaloneLesson(store, body.track || 'content');
+  }
+  const progMatch = path.match(/^\/api\/lessons\/([^/]+)\/progress$/);
+  if (progMatch && method === 'POST') {
+    const id = decodeURIComponent(progMatch[1]);
+    const lesson = store.lessons.find((l) => l.id === id);
+    if (lesson) {
+      lesson.progress = {
+        ...lesson.progress,
+        ...body,
+        completedAt: body.status === 'completed' ? (lesson.progress?.completedAt || new Date().toISOString()) : null,
+      };
+      saveLocalStore(store);
+      return lesson.progress;
+    }
+  }
+  return null;
+}
+
+async function api(path, options) {
+  if (useStandaloneMode) {
+    return standaloneApi(path, options);
+  }
+  try {
+    const res = await fetch(path, options);
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 405) {
+        useStandaloneMode = true;
+        return standaloneApi(path, options);
+      }
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    return res.status === 204 ? null : res.json();
+  } catch {
+    useStandaloneMode = true;
+    return standaloneApi(path, options);
+  }
 }
 
 function selectLesson(lesson) {

@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: antigravity-creator-lab
+    runtime: node
+    plan: free
+    buildCommand: "echo 'Zero-dependency Node 22 app'"
+    startCommand: "npm start"
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
