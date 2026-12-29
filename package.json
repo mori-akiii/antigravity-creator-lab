@@ -1,0 +1,11 @@
+{
+  "name": "antigravity-creator-lab",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --experimental-strip-types --watch server/index.ts",
+    "start": "node --experimental-strip-types server/index.ts",
+    "test": "node --experimental-strip-types --test tests/app.test.ts"
+  }
+}
